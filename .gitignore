@@ -38,3 +38,15 @@ scripts/
 # Local development notes
 /CLAUDE.md
 /PROGRESS.md
+
+# Keep the G1 FD2 launcher and regression tests reviewable.
+!scripts/
+scripts/*
+!scripts/run_g1_fd2_segment_3gpu.sh
+!tests/
+tests/*
+!tests/test_g1_fd2.py
+.planning/
+!scripts/g1_fd2_segment.kdl
+!scripts/benchmark_g1_fd2_batch.py
+!scripts/migrate_g1_fd2_batch.py

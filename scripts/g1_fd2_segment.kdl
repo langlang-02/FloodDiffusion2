@@ -1,0 +1,6 @@
+layout {
+    pane name="G1 FD2 GPUs1-3 bs64" command="bash" {
+        args "/data/langlang/Project/FloodDiffusion2/scripts/run_g1_fd2_segment_3gpu.sh"
+        close_on_exit false
+    }
+}

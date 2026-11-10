@@ -828,7 +828,11 @@ class WanModel(ModelMixin, ConfigMixin):
         )
 
         for block in self.blocks:
-            x = block(x, **kwargs)
+            if self.training and getattr(self, "gradient_checkpointing", False) and torch.is_grad_enabled():
+                from torch.utils.checkpoint import checkpoint
+                x = checkpoint(block, x, use_reentrant=False, **kwargs)
+            else:
+                x = block(x, **kwargs)
 
         # head
         x = self.head(x, e)

@@ -1,0 +1,68 @@
+# G1 rot69 latent 的 FD2 分段文本训练
+
+本入口冻结 FD1 的 G1 rot69 因果 VAE，用32维 posterior mean（不额外缩放）训练 FD2 生成器。生成器从随机权重开始，使用 Partial Attention、共享历史8窗口、CLIP ViT-B/32 token hidden states。未加入尚未构造的 latent FK 几何矩阵，扩散损失为有效窗口元素平均 MSE。
+
+## 数据与文本对齐
+
+复用相邻 `FloodDiffusion/outputs/bones_g1_native38`、`bones_g1_rot6d69` 和 `g1_segment_labels_v1`。VAE 为 `FloodDiffusion/outputs/g1_rot69_root_temporal_500ep_bs2048_mpjpe/best.pt`。
+
+文本来自 BONES-SEED 的 `seed_metadata_v002_temporal_labels.jsonl`，不使用整段全局描述。latent位置 j 的原始时间为：
+
+```text
+(start_frame + min(4*j, frames-1)) / 20 秒
+```
+
+采用左闭右开区间，保留原始镜像动作对应的左右标注。相邻相同描述合并，区间转换为 `text` 和 `text_end`；FD2 cross-attention mask 限制每个位置读取对应描述。间隙使用空文本并保留动作监督，20条完全无标注训练片段排除，最终148885条训练片段。训练/验证/测试沿用原始 source-group 划分；验证使用既有8107条冻结 cohort，测试不参与选择。
+
+## 启动与恢复
+
+以 Linux 用户 `langlang` 在 Zellij 中运行：
+
+```bash
+bash scripts/run_g1_fd2_segment_3gpu.sh
+# 同一输出目录恢复：
+bash scripts/run_g1_fd2_segment_3gpu.sh \
+  --resume outputs/g1_fd2_rot69_segment_clip_k8_500ep_bs128/latest.pt
+```
+
+固定物理 GPU1/2/3，每卡64，全局192。默认500epochs、1024hidden/8层/8头、chunk5个latent、10个schedule步、K8、CFG5、文本dropout0.1、EMA0.99。AdamW2e-4，1000update预热后余弦降至1e-6；VAE FP32，扩散BF16，启用非重入activation checkpointing。W&B在线项目为 `flood-g1-fd2`，使用langlang已有凭据，禁止输出或复制密钥。
+
+每轮保存latest，每25轮保存编号权重。沿用现有分段生成实验的策略：关闭周期性全量生成验证，仅在最后一轮生成验证并按global MPJPE保存best。恢复保留优化器、EMA、学习率进度与各rank RNG；源代码、数据、文本、VAE和CLIP身份必须匹配。DistributedSampler每轮至多丢弃2条训练样本，随shuffle轮换。
+
+日志位于 `outputs/g1_fd2_rot69_segment_clip_k8_500ep_bs128.log`；运行目录的 `live_status.json` 含step、loss、ETA和显存，`wandb_run.json` 含在线链接。
+
+## 验证
+
+```bash
+/data/langlang/envs/gentrack-momask/bin/python \
+  -m unittest discover -s tests -p test_g1_fd2.py -v
+```
+
+测试覆盖时间偏移/间隙/尾帧、细分文本mask、历史及窗口隔离、activation checkpoint梯度一致性。实际三卡完整模型/每卡128的短程训练、保存、恢复和生成评估在 `outputs/g1_fd2_smoke_production_shape` 验证；smoke评估仅证明流程，不能作为生成质量结论。
+
+## Batch 速度测试与续训（2026-11-03）
+
+三卡端到端实测包含数据加载、VAE、CLIP、FD2反向、DDP通信、AdamW和EMA。每档每轮使用相同12288条动作，先预热每卡1024条。64和128额外使用另一组相同样本复测；以下为汇总吞吐，轮耗时不含评估与权重落盘。
+
+| 每卡batch | 全局batch | 样本/秒 | 预计分钟/轮 | 峰值分配显存GiB/卡 |
+|---|---|---|---|---|
+| 64 | 192 | 193.27 | 12.84 | 4.12 |
+| 128 | 384 | 192.33 | 12.90 | 5.39 |
+| 256 | 768 | 131.37 | 18.89 | 8.06 |
+| 512 | 1536 | 84.95 | 29.21 | 13.53 |
+
+64与128基本持平（差异不足1%）；指定的64/256/512中选择64。正式训练从epoch1/update388切换到每卡64，保留模型、EMA、优化器与各rank RNG。原始检查点、身份与源码归档在运行目录的 `batch128_archive_epoch0001/`；迁移记录见 `batch_size_migration.json`。`latest.pt` 已更新为可直接恢复的64配置。输出目录保留历史名称 `g1_fd2_rot69_segment_clip_k8_500ep_bs128`，实际batch以identity/日志为准。
+
+目标仍为500epochs，剩余499轮每轮776updates，累计调度终点387612；1000update预热继续，不重启。W&B运行ID仍为 `f8dva8wb`。完整结果位于 `outputs/g1_fd2_batch_benchmark_20261103/summary.json`。
+
+### 临时目录与异常恢复
+
+启动脚本将 `TMPDIR`、`TMP`、`TEMP` 固定为 `/data/langlang/tmp/fd2`（权限700），供 Python、DataLoader 进程通信等临时文件使用，避免系统 `/tmp` 空间不足导致等待。保留短路径以满足 Unix socket 路径长度限制。该设置不迁移数据集或更换 W&B 账户。
+
+2026-11-09 从 epoch223 / step172660 恢复：此前 `/tmp/pymp-*` 创建失败后训练停滞。原 checkpoint 与错误日志保存在实验目录 `tmp_recovery_20261109/`。仍使用 GPU1/2/3、每卡64和原 W&B run。恢复命令：
+
+```bash
+bash scripts/run_g1_fd2_segment_3gpu.sh --resume outputs/g1_fd2_rot69_segment_clip_k8_500ep_bs128/latest.pt
+```
+
+检查是否正常训练时，应确认 `live_status.json` 的 step 和修改时间持续更新，不能仅依据进程存活或显存占用。

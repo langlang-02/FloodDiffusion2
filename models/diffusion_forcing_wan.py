@@ -703,6 +703,7 @@ class DiffForcingWanModel(nn.Module):
             "text": "text",
             "text_end": "text_end",
         },
+        text_module=None,
     ):
         super().__init__()
         self.input_keys = input_keys
@@ -756,7 +757,9 @@ class DiffForcingWanModel(nn.Module):
                 self.schedule_config["train_n_windows"] = 1
         self.time_scheduler = TriangularTimeScheduler(schedule_config)
         # Cross-attention module (text)
-        self.text_module = T5TextCrossModule(**text_config)
+        self.text_module = (
+            text_module if text_module is not None else T5TextCrossModule(**text_config)
+        )
 
         mean, std = load_statistics(self.mean_path, self.std_path, input_dim)
         self.register_buffer("mean", mean)

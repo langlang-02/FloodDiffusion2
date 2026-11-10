@@ -93,7 +93,6 @@ def main():
     p.add_argument('--history-warmup-epochs',type=float,default=5.)
     p.add_argument('--history-ramp-epochs',type=float,default=75.)
     a=p.parse_args()
-    if a.resume and a.init_checkpoint:raise ValueError('resume and init-checkpoint are exclusive')
     if not (0 <= a.history_max_prob <= 1) or a.history_noise_std < 0 or a.history_warmup_epochs < 0 or a.history_ramp_epochs <= 0:raise ValueError('Invalid history schedule')
     rank=int(os.environ['RANK']);local=int(os.environ['LOCAL_RANK']);world=int(os.environ['WORLD_SIZE'])
     torch.cuda.set_device(local);device=torch.device('cuda',local);dist.init_process_group('nccl',timeout=timedelta(minutes=60))
@@ -132,7 +131,7 @@ def main():
     if parent_identity['data_manifest_sha256'] != identity['data_sha256'] or parent_identity['rot_manifest_sha256'] != identity['rot_sha256']:
         raise ValueError('VAE/data identity mismatch')
     model=G1FD2(a.clip,device,a.hidden_dim,a.layers,a.windows,a.activation_checkpointing).to(device)
-    if a.init_checkpoint:
+    if a.init_checkpoint and not a.resume:
         initial=torch.load(a.init_checkpoint,map_location='cpu',weights_only=False)
         for key in ('vae_sha256','clip_sha256','data_sha256','rot_sha256'):
             if initial['identity'][key]!=identity[key]:raise ValueError(f'Initialization identity mismatch: {key}')

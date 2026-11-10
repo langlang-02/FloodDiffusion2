@@ -80,5 +80,6 @@ Using zero-based fractional epoch e, p=0.8*clip((e-5)/75,0,1).
 W&B logs probability, observed selection fraction, noise std and epoch progress.
 Validation generates motions every 10 epochs and at completion.
 Checkpoint identity includes source hashes, Git commit and initialization SHA256.
-`--resume` requires the same identity; omit `--init-checkpoint` only when starting
-without pretrained weights (resume and initialization are exclusive).
+`--resume` requires the same identity and initialization provenance arguments.
+With resume, model/optimizer/EMA/RNG load only from the resumed checkpoint; the
+initialization path is retained for provenance and is not loaded again.

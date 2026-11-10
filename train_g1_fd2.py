@@ -87,7 +87,15 @@ def main():
     p.add_argument('--workers',type=int,default=4);p.add_argument('--lr',type=float,default=2e-4)
     p.add_argument('--eval-every',type=int,default=0,help='Periodic generation validation interval; 0 disables periodic validation (final evaluation retained)');p.add_argument('--hidden-dim',type=int,default=1024)
     p.add_argument('--layers',type=int,default=8);p.add_argument('--smoke',action='store_true');p.add_argument('--resume')
-    a=p.parse_args();rank=int(os.environ['RANK']);local=int(os.environ['LOCAL_RANK']);world=int(os.environ['WORLD_SIZE'])
+    p.add_argument('--init-checkpoint')
+    p.add_argument('--history-noise-std',type=float,default=0.)
+    p.add_argument('--history-max-prob',type=float,default=.8)
+    p.add_argument('--history-warmup-epochs',type=float,default=5.)
+    p.add_argument('--history-ramp-epochs',type=float,default=75.)
+    a=p.parse_args()
+    if a.resume and a.init_checkpoint:raise ValueError('resume and init-checkpoint are exclusive')
+    if not (0 <= a.history_max_prob <= 1) or a.history_noise_std < 0 or a.history_warmup_epochs < 0 or a.history_ramp_epochs <= 0:raise ValueError('Invalid history schedule')
+    rank=int(os.environ['RANK']);local=int(os.environ['LOCAL_RANK']);world=int(os.environ['WORLD_SIZE'])
     torch.cuda.set_device(local);device=torch.device('cuda',local);dist.init_process_group('nccl',timeout=timedelta(minutes=60))
     torch.set_num_threads(2);torch.manual_seed(3407);np.random.seed(3407+rank);random.seed(3407+rank)
     torch.backends.cuda.matmul.allow_tf32=False;torch.backends.cudnn.allow_tf32=False
@@ -107,7 +115,7 @@ def main():
     if len(trainrows)!=segment_manifest['training_samples']:raise ValueError('Segment training list mismatch')
     production_samples=len(trainrows)
     if a.smoke:trainrows=trainrows[:world*a.batch_per_gpu*a.smoke_batches];valrows=valrows[:world*2]
-    files=['train_g1_fd2.py','g1_fd2/model.py','g1_fd2/data.py','g1_fd2/vae.py','models/vae_wan_1d.py','models/tools/wan_vae_1d.py','models/diffusion_forcing_wan.py','models/tools/wan_model.py','models/tools/attention.py','models/normalization.py','models/quadratic_loss.py']
+    files=['train_g1_fd2.py','g1_fd2/model.py','g1_fd2/data.py','g1_fd2/vae.py','models/vae_wan_1d.py','models/tools/wan_vae_1d.py','models/diffusion_forcing_wan.py','models/tools/wan_model.py','models/tools/attention.py','models/normalization.py','models/quadratic_loss.py','g1_fd2/history.py']
     identity=dict(config={k:v for k,v in vars(a).items() if k not in ('resume','output','smoke_stop_after_epoch')},world_size=world,
         vae_sha256=sha256(a.vae),clip_sha256=sha256(a.clip),data_sha256=sha256(Path(a.data_root)/'manifest.json'),
         rot_sha256=sha256(Path(a.rot_root)/'manifest.json'),cohort_sha256=sha256(Path(a.fixed_val)/'manifest.json'),
@@ -115,10 +123,21 @@ def main():
         train_samples=len(trainrows),val_samples=len(valrows),latent='frozen posterior mean, unscaled',
         selection='minimum fixed-val generated global MPJPE equal-clip mean',text='frozen CLIP token states; source-time-aligned per-latent segment conditions; empty gap conditions',
         precision='frozen VAE fp32, diffusion bf16 autocast',ema=.99,attention='partial',windows=a.windows,geometry_loss='none; latent MSE',evaluation_policy='final generation only' if a.eval_every==0 else 'periodic and final generation',metric_sha256=sha256(ROOT.parent/'momask-codes/evaluation/g1_metrics.py'),xml_sha256=sha256(Path(a.data_root)/'kinematic.xml'))
+    import subprocess
+    identity['git_commit']=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
+    identity['history_augmentation']=dict(kind='Gaussian latent history proxy, not model rollout',std=a.history_noise_std,max_probability=a.history_max_prob,warmup_epochs=a.history_warmup_epochs,ramp_epochs=a.history_ramp_epochs)
+    identity['init_checkpoint_sha256']=sha256(a.init_checkpoint) if a.init_checkpoint else None
+    if a.init_checkpoint:identity['initialization']='baseline generator weights; fresh optimizer and EMA; frozen VAE/CLIP'
     vae, parent_identity = load_vae(a.vae, device)
     if parent_identity['data_manifest_sha256'] != identity['data_sha256'] or parent_identity['rot_manifest_sha256'] != identity['rot_sha256']:
         raise ValueError('VAE/data identity mismatch')
     model=G1FD2(a.clip,device,a.hidden_dim,a.layers,a.windows,a.activation_checkpointing).to(device)
+    if a.init_checkpoint:
+        initial=torch.load(a.init_checkpoint,map_location='cpu',weights_only=False)
+        for key in ('vae_sha256','clip_sha256','data_sha256','rot_sha256'):
+            if initial['identity'][key]!=identity[key]:raise ValueError(f'Initialization identity mismatch: {key}')
+        model.load_state_dict(initial['model'],strict=True)
+        del initial
     ema=copy.deepcopy(model.model).eval().requires_grad_(False)
     optimizer=torch.optim.AdamW(model.parameters(),lr=a.lr,betas=(.9,.99),weight_decay=0.)
     start=step=0;best=float('inf');schedule_total=None
@@ -146,13 +165,17 @@ def main():
     total=schedule_total or (step+(a.epochs-start)*len(loader));began=time.time();initial_step=step
     for epoch in range(start,a.epochs):
         sampler.set_epoch(epoch);model.train();acc=0.;count=0;epstart=time.time()
-        for features,lengths,texts,rows in loader:
+        for batch_index,(features,lengths,texts,rows) in enumerate(loader):
             features=features.to(device);lengths=lengths.to(device)
             latent=encode_motion(vae,features)
             lr=a.lr*min((step+1)/1000,1.) if step<1000 else 1e-6+.5*(a.lr-1e-6)*(1+math.cos(math.pi*(step-1000)/max(total-1001,1)))
             for group in optimizer.param_groups:group['lr']=lr
             optimizer.zero_grad(set_to_none=True)
-            with torch.autocast('cuda',dtype=torch.bfloat16):loss=ddp(dict(feature=latent,feature_length=1+(lengths-1+3)//4,**conditions(texts)))['total']
+            from g1_fd2.history import replacement_probability
+            probability=replacement_probability(epoch+batch_index/len(loader),a.history_warmup_epochs,a.history_ramp_epochs,a.history_max_prob) if a.history_noise_std else 0.
+            with torch.autocast('cuda',dtype=torch.bfloat16):
+                terms=ddp(dict(feature=latent,feature_length=1+(lengths-1+3)//4,history_probability=probability,history_noise_std=a.history_noise_std,**conditions(texts)))
+                loss=terms['total']
             if not torch.isfinite(loss):raise FloatingPointError('nonfinite training loss')
             loss.backward();grad=torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True);optimizer.step()
             with torch.no_grad():
@@ -162,9 +185,10 @@ def main():
                 metric=loss.detach().clone();dist.all_reduce(metric);metric/=world
                 counts=torch.tensor(list(model.text_module.last_condition_stats.values()),device=device,dtype=torch.float64);dist.all_reduce(counts)
                 peak=torch.tensor(torch.cuda.max_memory_allocated()/2**30,device=device);dist.all_reduce(peak,op=dist.ReduceOp.MAX)
+                selected=terms['history_selected_fraction'].detach().clone();dist.all_reduce(selected);selected/=world
                 if rank==0:
                     elapsed=time.time()-began;eta=elapsed/max(step-initial_step,1)*(total-step)
-                    log={'train/loss':float(metric),'train/grad_norm':float(grad),'lr':lr,'epoch':epoch+1,'step':step,'eta_hours':eta/3600,'train/global_batch':int(counts[0]),'condition/cfg_dropout_fraction':float(counts[1]/counts[0]),'condition/gap_fraction':float(counts[2]/counts[3]),'condition/segments_per_sample':float(counts[4]/counts[0]),'memory/peak_allocated_gib':float(peak),'train/samples_per_second':(step-initial_step)*a.batch_per_gpu*world/elapsed}
+                    log={'history/probability':probability,'history/selected_fraction':float(selected),'history/noise_std':a.history_noise_std,'history/epoch_progress':epoch+batch_index/len(loader),'train/loss':float(metric),'train/grad_norm':float(grad),'lr':lr,'epoch':epoch+1,'step':step,'eta_hours':eta/3600,'train/global_batch':int(counts[0]),'condition/cfg_dropout_fraction':float(counts[1]/counts[0]),'condition/gap_fraction':float(counts[2]/counts[3]),'condition/segments_per_sample':float(counts[4]/counts[0]),'memory/peak_allocated_gib':float(peak),'train/samples_per_second':(step-initial_step)*a.batch_per_gpu*world/elapsed}
                     write_json(out/'live_status.json',log)
                     print(json.dumps(log),flush=True)
                     if run:run.log(log,step=step)

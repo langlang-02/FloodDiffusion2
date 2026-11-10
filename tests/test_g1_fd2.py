@@ -35,6 +35,40 @@ def text_module():
 
 
 class G1FD2Tests(unittest.TestCase):
+    def test_history_noise_changes_only_condition_and_preserves_targets(self):
+        from g1_fd2.history import replacement_probability
+        self.assertEqual(replacement_probability(5,5,75,.8),0)
+        self.assertAlmostEqual(replacement_probability(42.5,5,75,.8),.4)
+        self.assertAlmostEqual(replacement_probability(100,5,75,.8),.8)
+        adapter = DiffForcingWanModel(input_dim=4, hidden_dim=64, ffn_dim=128,
+            freq_dim=16, num_heads=4, num_layers=2, attn_type='partial',
+            prediction_type='vel', text_module=text_module(),
+            schedule_config=dict(noise_type='linear',chunk_size=5,steps=10,
+                                 random_epsilon=0.,sigma_type='zero',train_n_windows=3))
+        # Zero velocity predictions make loss depend only on true targets.
+        captured=[]
+        def zero_forward(xs, *args, **kwargs):
+            captured.append([v.detach().clone() for v in xs])
+            return [torch.zeros_like(v,requires_grad=True) for v in xs]
+        from unittest.mock import patch
+        feature=torch.randn(1,30,4)
+        original=feature.clone()
+        batch=dict(feature=feature,feature_length=torch.tensor([30]),text=[['walk']],text_end=[[30]],history_noise_std=.1)
+        with patch.object(adapter.model,'forward',side_effect=zero_forward):
+            torch.manual_seed(7);np.random.seed(7)
+            baseline=adapter(dict(batch,history_probability=0.))
+            torch.manual_seed(7);np.random.seed(7)
+            corrupted=adapter(dict(batch,history_probability=1.))
+        torch.testing.assert_close(feature,original)
+        torch.testing.assert_close(baseline['total'],corrupted['total'],rtol=0,atol=0)
+        self.assertEqual(float(corrupted['history_selected_fraction']),1.)
+        self.assertGreater(float((captured[0][0]-captured[1][0]).abs().max()),0.)
+        # All changed tokens precede the first noisy window in the packed stream.
+        changed=(captured[0][0]-captured[1][0]).abs().sum((0,2,3))>0
+        last=int(changed.nonzero()[-1])
+        self.assertTrue(changed[:last+1].all())
+        self.assertFalse(changed[last+1:].any())
+
     def test_alignment_offsets_gaps_mirror_and_tail(self):
         events = validate_events([
             dict(start_time=2.2, end_time=2.6, description='walk'),

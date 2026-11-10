@@ -66,3 +66,19 @@ bash scripts/run_g1_fd2_segment_3gpu.sh --resume outputs/g1_fd2_rot69_segment_cl
 ```
 
 检查是否正常训练时，应确认 `live_status.json` 的 step 和修改时间持续更新，不能仅依据进程存活或显存占用。
+
+## Latent history corruption experiment (2026-11-11)
+
+`bash scripts/run_g1_fd2_history_3gpu.sh` runs as langlang on physical GPUs 1/2/3.
+It initializes generator weights from the stopped baseline checkpoint (epoch 386),
+then trains a fresh optimizer/EMA for 100 additional epochs with LR 2e-5.
+Only shared historical latent inputs receive additive N(0, 0.1^2) noise;
+future interpolation inputs, targets, masks and text alignment remain unchanged.
+This is a noisy-history proxy, not model-generated self-rollout. One Bernoulli
+choice per sample shares one perturbed history across packed windows.
+Using zero-based fractional epoch e, p=0.8*clip((e-5)/75,0,1).
+W&B logs probability, observed selection fraction, noise std and epoch progress.
+Validation generates motions every 10 epochs and at completion.
+Checkpoint identity includes source hashes, Git commit and initialization SHA256.
+`--resume` requires the same identity; omit `--init-checkpoint` only when starting
+without pretrained weights (resume and initialization are exclusive).

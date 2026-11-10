@@ -1025,6 +1025,11 @@ class DiffForcingWanModel(nn.Module):
         seq_len) is expanded to patch granularity; rope_ids' f_ids stays at
         frame level since rope_apply broadcasts across H/W internally.
         """
+        history_probability = float(x.get("history_probability", 0.0))
+        history_noise_std = float(x.get("history_noise_std", 0.0))
+        if not 0 <= history_probability <= 1 or history_noise_std < 0:
+            raise ValueError("Invalid history corruption settings")
+        history_selected = []
         x = self._extract_inputs(x)
         feature_original = x["feature"]
         feature_length = x["feature_length"]
@@ -1127,6 +1132,12 @@ class DiffForcingWanModel(nn.Module):
             ca = clean_alphas[0][clean_frame_start:clean_frame_end]
             cb = clean_betas[0][clean_frame_start:clean_frame_end]
             x0_c = x0_i[:, clean_frame_start:clean_frame_end, ...]
+            # Corrupt only shared historical inputs, never x0_i / future targets.
+            selected = (clean_len > 0 and history_probability > 0
+                        and torch.rand((), device=device).item() < history_probability)
+            history_selected.append(float(selected))
+            if selected:
+                x0_c = x0_c + torch.randn_like(x0_c) * history_noise_std
             eps_c = eps_i[:, clean_frame_start:clean_frame_end, ...]
             parts_xt = [
                 x0_c * ca[None, :, None, None]
@@ -1287,7 +1298,8 @@ class DiffForcingWanModel(nn.Module):
                 sample_n += error.numel()
             loss = loss + sample_se_sum / max(sample_n, 1)
         loss = loss / batch_size
-        return {"total": loss, "mse": loss}
+        return {"total": loss, "mse": loss,
+                "history_selected_fraction": loss.new_tensor(history_selected).mean()}
 
     def generate(self, x):
         """

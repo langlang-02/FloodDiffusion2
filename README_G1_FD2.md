@@ -122,3 +122,28 @@ evaluators. `best_tmr.pt` and `best_omg.pt` independently maximize same-caption
 multi-positive top1. All scheduled evaluation checkpoints are retained. MPJPE
 is not the checkpoint-selection criterion for this run. The initial baseline is
 logged under `baseline/`. Full manifests include checkpoint and reference hashes.
+
+### Four-GPU rollout batch-size benchmark
+
+`scripts/benchmark_g1_fd2_rollout_batch.py` measures the complete training update
+on fixed per-rank motion IDs with rollout depth from the checkpoint and entry
+probability0.8. All batch sizes use the same1536 warm-up samples and3072 measured
+samples per rank. Timing includes VAE, CLIP, three sequential model windows,
+backward, DDP synchronization, clipping, AdamW and EMA. It excludes checkpoints
+and semantic evaluation. Candidate runs are isolated from production training.
+
+When migrating batch size at a saved epoch boundary, the learned model, EMA,
+optimizer and per-rank RNG states remain exact. `g1_fd2/schedule.py` anchors the
+current cosine phase to avoid an LR jump as the remaining update count changes.
+Rollout probabilities and every20-epoch semantic evaluations remain epoch-based.
+The experiment's original source/checkpoint identity is archived before migration.
+
+The 2026-11-11 benchmark selected **batch128 per GPU (global512)** for this run.
+Initial128 measurement was149.02 samples/s and its repeat151.51 samples/s;
+48/64/256/512 initial measurements were119.95/129.21/107.69/63.42 samples/s.
+Measured peak allocated memory at128 was5.99GiB per GPU. Detailed matched-input
+results and the final repeated-run selection are in
+`outputs/rollout_bs_benchmark_20261111/summary.json`.
+Training resumes at completed epoch5/update3880, preserving optimizer/EMA/RNG.
+The launch script now automatically resumes `latest.pt` if present and locks
+against duplicate launchers. Semantic evaluation remains every20 new epochs.

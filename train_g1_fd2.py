@@ -122,7 +122,7 @@ def main():
     if len(trainrows)!=segment_manifest['training_samples']:raise ValueError('Segment training list mismatch')
     production_samples=len(trainrows)
     if a.smoke:trainrows=trainrows[:world*a.batch_per_gpu*a.smoke_batches];valrows=valrows[:world*2]
-    files=['train_g1_fd2.py','g1_fd2/model.py','g1_fd2/data.py','g1_fd2/vae.py','models/vae_wan_1d.py','models/tools/wan_vae_1d.py','models/diffusion_forcing_wan.py','models/tools/wan_model.py','models/tools/attention.py','models/normalization.py','models/quadratic_loss.py','g1_fd2/history.py','g1_fd2/rollout.py','scripts/evaluate_g1_semantics.py','scripts/generate_g1_tmr_cohort.py','scripts/evaluate_g1_tmr_comparison.py','scripts/evaluate_g1_omg.py']
+    files=['train_g1_fd2.py','g1_fd2/model.py','g1_fd2/data.py','g1_fd2/vae.py','models/vae_wan_1d.py','models/tools/wan_vae_1d.py','models/diffusion_forcing_wan.py','models/tools/wan_model.py','models/tools/attention.py','models/normalization.py','models/quadratic_loss.py','g1_fd2/history.py','g1_fd2/schedule.py','g1_fd2/rollout.py','scripts/evaluate_g1_semantics.py','scripts/generate_g1_tmr_cohort.py','scripts/evaluate_g1_tmr_comparison.py','scripts/evaluate_g1_omg.py']
     identity=dict(config={k:v for k,v in vars(a).items() if k not in ('resume','output','smoke_stop_after_epoch')},world_size=world,
         vae_sha256=sha256(a.vae),clip_sha256=sha256(a.clip),data_sha256=sha256(Path(a.data_root)/'manifest.json'),
         rot_sha256=sha256(Path(a.rot_root)/'manifest.json'),cohort_sha256=sha256(Path(a.fixed_val)/'manifest.json'),
@@ -154,12 +154,12 @@ def main():
         del initial
     ema=copy.deepcopy(model.model).eval().requires_grad_(False)
     optimizer=torch.optim.AdamW(model.parameters(),lr=a.lr,betas=(.9,.99),weight_decay=0.)
-    start=step=0;best=float('inf');schedule_total=None;semantic_best={'tmr':-float('inf'),'omg':-float('inf')}
+    start=step=0;best=float('inf');schedule_total=None;lr_schedule_anchor=None;semantic_best={'tmr':-float('inf'),'omg':-float('inf')}
     if a.resume:
         ck=torch.load(a.resume,map_location='cpu',weights_only=False)
         if ck['identity']!=identity:raise ValueError('Resume identity mismatch')
         model.load_state_dict(ck['model']);ema.load_state_dict(ck['ema']);optimizer.load_state_dict(ck['optimizer'])
-        start,step,best=ck['epoch'],ck['step'],ck['best'];semantic_best=ck.get('semantic_best',semantic_best);schedule_total=ck.get('schedule_total');restore(ck['rng'][rank]);del ck
+        start,step,best=ck['epoch'],ck['step'],ck['best'];semantic_best=ck.get('semantic_best',semantic_best);schedule_total=ck.get('schedule_total');lr_schedule_anchor=ck.get('lr_schedule_anchor');restore(ck['rng'][rank]);del ck
     else:torch.manual_seed(3407+rank)
     run=None
     if rank==0:
@@ -170,6 +170,14 @@ def main():
             run=wandb.init(project='flood-g1-fd2',entity='langlang-02-ustc',name=out.name,
                 id=old.get('id'),resume='must' if old else None,config=identity,dir=str(out),mode='online',allow_val_change=True)
             write_json(track,dict(id=run.id,url=run.url,entity=run.entity,project=run.project))
+            migration_path=out/'batch_size_migration.json'
+            if a.resume and migration_path.exists():
+                migration=json.loads(migration_path.read_text())
+                benchmark=json.loads(Path(migration['benchmark']).read_text())
+                run.summary.update({'performance/selected_batch_per_gpu':a.batch_per_gpu,
+                    'performance/migration_epoch':migration['epoch'],'performance/migration_step':migration['step'],
+                    'performance/lr_before':migration['lr_before'],'performance/lr_after':migration['lr_after'],
+                    **{f"performance/batch{c['batch_per_gpu']}_samples_per_second":c['samples_per_second'] for c in benchmark['candidates']}})
         print(f'Training {len(trainrows)} clips, frozen VAE, world={world}, global batch={a.batch_per_gpu*world}',flush=True)
     if a.semantic_baseline:
         reference=json.loads((Path(a.semantic_baseline)/'provenance.json').read_text())
@@ -187,7 +195,8 @@ def main():
         for batch_index,(features,lengths,texts,rows) in enumerate(loader):
             features=features.to(device);lengths=lengths.to(device)
             latent=encode_motion(vae,features)
-            lr=a.lr*min((step+1)/1000,1.) if step<1000 else 1e-6+.5*(a.lr-1e-6)*(1+math.cos(math.pi*(step-1000)/max(total-1001,1)))
+            from g1_fd2.schedule import learning_rate
+            lr=learning_rate(step,total,a.lr,lr_schedule_anchor)
             for group in optimizer.param_groups:group['lr']=lr
             optimizer.zero_grad(set_to_none=True)
             from g1_fd2.history import replacement_probability
@@ -221,7 +230,7 @@ def main():
         states=[None]*world;dist.all_gather_object(states,rng())
         if rank==0:
             payload=dict(model=model.state_dict(),ema=ema.state_dict(),optimizer=optimizer.state_dict(),identity=identity,
-                         epoch=epoch+1,step=step,best=best,rng=states,schedule_total=total,semantic_best=semantic_best)
+                         epoch=epoch+1,step=step,best=best,rng=states,schedule_total=total,semantic_best=semantic_best,lr_schedule_anchor=lr_schedule_anchor)
             save(out/'latest.pt',payload)
             if improved:save(out/'best.pt',payload)
             semantic_due=a.semantic_every>0 and ((epoch+1)%a.semantic_every==0 or epoch+1==a.epochs)

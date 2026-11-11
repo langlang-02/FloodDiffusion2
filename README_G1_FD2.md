@@ -83,3 +83,42 @@ Checkpoint identity includes source hashes, Git commit and initialization SHA256
 `--resume` requires the same identity and initialization provenance arguments.
 With resume, model/optimizer/EMA/RNG load only from the resumed checkpoint; the
 initialization path is retained for provenance and is not loaded again.
+
+## Actual self-rollout from FD2 epoch 100 (2026-11-11)
+
+`scripts/run_g1_fd2_rollout_4gpu.sh` starts a new 100-epoch fine-tuning run as
+langlang on physical GPUs 0/1/2/3, batch48 per rank (global192), LR2e-5.
+The initialization is the **EMA** in the original FD2 `epoch_0100.pt`, also used
+for the initial semantic baseline. Optimizer and fine-tuning epoch count reset.
+
+Training uses three consecutive FD2 windows, width5 latent tokens each (short
+clips can have a shortened last window), beginning at a random valid location.
+Each window keeps FD2's triangular per-token noise levels and text-time masks.
+`z_hat = z_t + (1-t)*v_hat` reconstructs clean latent estimates. Predictions are
+detached before feeding subsequent historical inputs; future supervision always
+comes from the immutable GT latent. Each sample starts from GT history; at each
+boundary it enters self-rollout with epoch-scheduled probability and then stays
+in rollout for the rest of that chain. This uses single-forward estimates, as
+ReactiveBFM does, not a complete inference sampler. Gaussian-history noise is
+disabled. The previous 8-window packed path remains available with depth1;
+depth3 uses three sequential windows instead of eight independent packed windows.
+The entry probability remains 0 for five new epochs, ramps to0.8 over75 epochs,
+and holds for20 epochs. Actual boundary selection fraction is logged separately.
+
+Every20 **new** epochs, paused training saves an EMA-evaluable checkpoint and
+runs `scripts/evaluate_g1_semantics.py` on the same1024 held-out windows as the
+initial baseline. TMR uses1975 caption segments; OMG uses1086 eligible central
+60-frame/30Hz crops. Pinned motion encoders, exact matching cached text/reference
+embeddings, seed20261110, batch32 generation, and the same conversion adapters
+are used across checkpoints. Adapter calibration checks are required. These are
+external BONES-SEED validation results, not official benchmark results; possible
+evaluator training overlap is not established. No GT motion prefix is injected.
+
+W&B logs `semantic/{tmr,omg}/r_precision_top{1,2,3}`, `multi_positive_top{1,2,3}`,
+matching score, FID and sample counts. Retrieval uses32 candidates and five fixed
+shuffle repeats. TMR and OMG have different embedding spaces and retrieval
+protocols; compare checkpoints **within** each evaluator, not raw scores between
+evaluators. `best_tmr.pt` and `best_omg.pt` independently maximize same-caption
+multi-positive top1. All scheduled evaluation checkpoints are retained. MPJPE
+is not the checkpoint-selection criterion for this run. The initial baseline is
+logged under `baseline/`. Full manifests include checkpoint and reference hashes.

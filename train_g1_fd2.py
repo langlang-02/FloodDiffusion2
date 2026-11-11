@@ -88,12 +88,20 @@ def main():
     p.add_argument('--eval-every',type=int,default=0,help='Periodic generation validation interval; 0 disables periodic validation (final evaluation retained)');p.add_argument('--hidden-dim',type=int,default=1024)
     p.add_argument('--layers',type=int,default=8);p.add_argument('--smoke',action='store_true');p.add_argument('--resume')
     p.add_argument('--init-checkpoint')
+    p.add_argument('--init-weights',choices=['model','ema'],default='model')
+    p.add_argument('--expected-init-epoch',type=int)
+    p.add_argument('--rollout-depth',type=int,default=1)
+    p.add_argument('--semantic-every',type=int,default=0)
+    p.add_argument('--semantic-baseline')
+    p.add_argument('--semantic-limit',type=int,default=0)
     p.add_argument('--history-noise-std',type=float,default=0.)
     p.add_argument('--history-max-prob',type=float,default=.8)
     p.add_argument('--history-warmup-epochs',type=float,default=5.)
     p.add_argument('--history-ramp-epochs',type=float,default=75.)
     a=p.parse_args()
     if not (0 <= a.history_max_prob <= 1) or a.history_noise_std < 0 or a.history_warmup_epochs < 0 or a.history_ramp_epochs <= 0:raise ValueError('Invalid history schedule')
+    if a.rollout_depth < 1 or a.semantic_every < 0:raise ValueError('Invalid rollout/evaluation settings')
+    if a.rollout_depth > 1 and a.history_noise_std:raise ValueError('Use prediction feedback separately from Gaussian-history ablation')
     rank=int(os.environ['RANK']);local=int(os.environ['LOCAL_RANK']);world=int(os.environ['WORLD_SIZE'])
     torch.cuda.set_device(local);device=torch.device('cuda',local);dist.init_process_group('nccl',timeout=timedelta(minutes=60))
     torch.set_num_threads(2);torch.manual_seed(3407);np.random.seed(3407+rank);random.seed(3407+rank)
@@ -114,7 +122,7 @@ def main():
     if len(trainrows)!=segment_manifest['training_samples']:raise ValueError('Segment training list mismatch')
     production_samples=len(trainrows)
     if a.smoke:trainrows=trainrows[:world*a.batch_per_gpu*a.smoke_batches];valrows=valrows[:world*2]
-    files=['train_g1_fd2.py','g1_fd2/model.py','g1_fd2/data.py','g1_fd2/vae.py','models/vae_wan_1d.py','models/tools/wan_vae_1d.py','models/diffusion_forcing_wan.py','models/tools/wan_model.py','models/tools/attention.py','models/normalization.py','models/quadratic_loss.py','g1_fd2/history.py']
+    files=['train_g1_fd2.py','g1_fd2/model.py','g1_fd2/data.py','g1_fd2/vae.py','models/vae_wan_1d.py','models/tools/wan_vae_1d.py','models/diffusion_forcing_wan.py','models/tools/wan_model.py','models/tools/attention.py','models/normalization.py','models/quadratic_loss.py','g1_fd2/history.py','g1_fd2/rollout.py','scripts/evaluate_g1_semantics.py','scripts/generate_g1_tmr_cohort.py','scripts/evaluate_g1_tmr_comparison.py','scripts/evaluate_g1_omg.py']
     identity=dict(config={k:v for k,v in vars(a).items() if k not in ('resume','output','smoke_stop_after_epoch')},world_size=world,
         vae_sha256=sha256(a.vae),clip_sha256=sha256(a.clip),data_sha256=sha256(Path(a.data_root)/'manifest.json'),
         rot_sha256=sha256(Path(a.rot_root)/'manifest.json'),cohort_sha256=sha256(Path(a.fixed_val)/'manifest.json'),
@@ -125,8 +133,13 @@ def main():
     import subprocess
     identity['git_commit']=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
     identity['history_augmentation']=dict(kind='Gaussian latent history proxy, not model rollout',std=a.history_noise_std,max_probability=a.history_max_prob,warmup_epochs=a.history_warmup_epochs,ramp_epochs=a.history_ramp_epochs)
+    if a.rollout_depth>1:identity['history_augmentation']['kind']='contiguous detached linear-flow x0 prediction feedback';identity['history_augmentation']['depth']=a.rollout_depth
+    if a.semantic_every:
+        identity['selection']='separate best TMR and OMG multi-positive top1; MPJPE auxiliary only'
+        identity['evaluation_policy']=f'TMR and OMG every {a.semantic_every} new epochs and at completion; initial checkpoint baseline'
+    identity['semantic_baseline_sha256']=sha256(Path(a.semantic_baseline)/'metrics.json') if a.semantic_baseline else None
     identity['init_checkpoint_sha256']=sha256(a.init_checkpoint) if a.init_checkpoint else None
-    if a.init_checkpoint:identity['initialization']='baseline generator weights; fresh optimizer and EMA; frozen VAE/CLIP'
+    if a.init_checkpoint:identity['initialization']=f'baseline {a.init_weights} weights; fresh optimizer and EMA; frozen VAE/CLIP'
     vae, parent_identity = load_vae(a.vae, device)
     if parent_identity['data_manifest_sha256'] != identity['data_sha256'] or parent_identity['rot_manifest_sha256'] != identity['rot_sha256']:
         raise ValueError('VAE/data identity mismatch')
@@ -135,16 +148,18 @@ def main():
         initial=torch.load(a.init_checkpoint,map_location='cpu',weights_only=False)
         for key in ('vae_sha256','clip_sha256','data_sha256','rot_sha256'):
             if initial['identity'][key]!=identity[key]:raise ValueError(f'Initialization identity mismatch: {key}')
+        if a.expected_init_epoch is not None and initial['epoch']!=a.expected_init_epoch:raise ValueError('Wrong initialization epoch')
         model.load_state_dict(initial['model'],strict=True)
+        if a.init_weights=='ema':model.model.load_state_dict(initial['ema'],strict=True)
         del initial
     ema=copy.deepcopy(model.model).eval().requires_grad_(False)
     optimizer=torch.optim.AdamW(model.parameters(),lr=a.lr,betas=(.9,.99),weight_decay=0.)
-    start=step=0;best=float('inf');schedule_total=None
+    start=step=0;best=float('inf');schedule_total=None;semantic_best={'tmr':-float('inf'),'omg':-float('inf')}
     if a.resume:
         ck=torch.load(a.resume,map_location='cpu',weights_only=False)
         if ck['identity']!=identity:raise ValueError('Resume identity mismatch')
         model.load_state_dict(ck['model']);ema.load_state_dict(ck['ema']);optimizer.load_state_dict(ck['optimizer'])
-        start,step,best=ck['epoch'],ck['step'],ck['best'];schedule_total=ck.get('schedule_total');restore(ck['rng'][rank]);del ck
+        start,step,best=ck['epoch'],ck['step'],ck['best'];semantic_best=ck.get('semantic_best',semantic_best);schedule_total=ck.get('schedule_total');restore(ck['rng'][rank]);del ck
     else:torch.manual_seed(3407+rank)
     run=None
     if rank==0:
@@ -156,6 +171,11 @@ def main():
                 id=old.get('id'),resume='must' if old else None,config=identity,dir=str(out),mode='online',allow_val_change=True)
             write_json(track,dict(id=run.id,url=run.url,entity=run.entity,project=run.project))
         print(f'Training {len(trainrows)} clips, frozen VAE, world={world}, global batch={a.batch_per_gpu*world}',flush=True)
+    if a.semantic_baseline:
+        reference=json.loads((Path(a.semantic_baseline)/'provenance.json').read_text())
+        if reference['checkpoint_sha256']!=identity['init_checkpoint_sha256']:raise ValueError('Semantic baseline checkpoint mismatch')
+        baseline=json.loads((Path(a.semantic_baseline)/'metrics.json').read_text())
+        if rank==0 and run and not a.resume:run.log({f'baseline/{k}':v for k,v in baseline.items()},step=0)
     dist.barrier();ddp=DDP(model,device_ids=[local])
     dataset=SegmentMotions(trainrows,a.rot_root,labels,True)
     sampler=DistributedSampler(dataset,num_replicas=world,rank=rank,shuffle=True,seed=3407,drop_last=True)
@@ -171,9 +191,9 @@ def main():
             for group in optimizer.param_groups:group['lr']=lr
             optimizer.zero_grad(set_to_none=True)
             from g1_fd2.history import replacement_probability
-            probability=replacement_probability(epoch+batch_index/len(loader),a.history_warmup_epochs,a.history_ramp_epochs,a.history_max_prob) if a.history_noise_std else 0.
+            probability=replacement_probability(epoch+batch_index/len(loader),a.history_warmup_epochs,a.history_ramp_epochs,a.history_max_prob) if (a.history_noise_std or a.rollout_depth>1) else 0.
             with torch.autocast('cuda',dtype=torch.bfloat16):
-                terms=ddp(dict(feature=latent,feature_length=1+(lengths-1+3)//4,history_probability=probability,history_noise_std=a.history_noise_std,**conditions(texts)))
+                terms=ddp(dict(feature=latent,feature_length=1+(lengths-1+3)//4,history_probability=probability,history_noise_std=a.history_noise_std,rollout_depth=a.rollout_depth,**conditions(texts)))
                 loss=terms['total']
             if not torch.isfinite(loss):raise FloatingPointError('nonfinite training loss')
             loss.backward();grad=torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True);optimizer.step()
@@ -187,13 +207,13 @@ def main():
                 selected=terms['history_selected_fraction'].detach().clone();dist.all_reduce(selected);selected/=world
                 if rank==0:
                     elapsed=time.time()-began;eta=elapsed/max(step-initial_step,1)*(total-step)
-                    log={'history/probability':probability,'history/selected_fraction':float(selected),'history/noise_std':a.history_noise_std,'history/epoch_progress':epoch+batch_index/len(loader),'train/loss':float(metric),'train/grad_norm':float(grad),'lr':lr,'epoch':epoch+1,'step':step,'eta_hours':eta/3600,'train/global_batch':int(counts[0]),'condition/cfg_dropout_fraction':float(counts[1]/counts[0]),'condition/gap_fraction':float(counts[2]/counts[3]),'condition/segments_per_sample':float(counts[4]/counts[0]),'memory/peak_allocated_gib':float(peak),'train/samples_per_second':(step-initial_step)*a.batch_per_gpu*world/elapsed}
+                    log={'history/rollout_depth':a.rollout_depth,'history/probability':probability,'history/selected_fraction':float(selected),'history/noise_std':a.history_noise_std,'history/epoch_progress':epoch+batch_index/len(loader),'train/loss':float(metric),'train/grad_norm':float(grad),'lr':lr,'epoch':epoch+1,'step':step,'eta_hours':eta/3600,'train/global_batch':int(counts[0]),'condition/cfg_dropout_fraction':float(counts[1]/counts[0]),'condition/gap_fraction':float(counts[2]/counts[3]),'condition/segments_per_sample':float(counts[4]/counts[0]),'memory/peak_allocated_gib':float(peak),'train/samples_per_second':(step-initial_step)*a.batch_per_gpu*world/elapsed}
                     write_json(out/'live_status.json',log)
                     print(json.dumps(log),flush=True)
                     if run:run.log(log,step=step)
         values=torch.tensor([acc,count],device=device,dtype=torch.float64);dist.all_reduce(values)
         validation=None;improved=False
-        if (a.eval_every>0 and (epoch+1)%a.eval_every==0) or epoch+1==a.epochs:
+        if (a.eval_every>0 and (epoch+1)%a.eval_every==0) or (epoch+1==a.epochs and not a.semantic_every):
             trained=model.model;model.model=ema
             validation=evaluate(model,vae,valloader,a,rank,world,device,epoch+1);model.model=trained
             assert validation['samples']==len(valrows)
@@ -201,10 +221,27 @@ def main():
         states=[None]*world;dist.all_gather_object(states,rng())
         if rank==0:
             payload=dict(model=model.state_dict(),ema=ema.state_dict(),optimizer=optimizer.state_dict(),identity=identity,
-                         epoch=epoch+1,step=step,best=best,rng=states,schedule_total=total)
+                         epoch=epoch+1,step=step,best=best,rng=states,schedule_total=total,semantic_best=semantic_best)
             save(out/'latest.pt',payload)
             if improved:save(out/'best.pt',payload)
-            if a.smoke or (epoch+1)%25==0 or epoch+1==a.epochs:save(out/f'epoch_{epoch+1:04d}.pt',payload)
+            semantic_due=a.semantic_every>0 and ((epoch+1)%a.semantic_every==0 or epoch+1==a.epochs)
+            if a.smoke or (epoch+1)%25==0 or epoch+1==a.epochs or semantic_due:save(out/f'epoch_{epoch+1:04d}.pt',payload)
+            if semantic_due:
+                # Dedicated subprocesses keep encoders and text dependencies outside DDP.
+                eval_dir=out/f'semantic_epoch_{epoch+1:04d}'
+                torch.cuda.empty_cache()
+                subprocess.run([sys.executable,str(ROOT/'scripts/evaluate_g1_semantics.py'),
+                    '--checkpoint',str((out/f'epoch_{epoch+1:04d}.pt').resolve()),
+                    '--output',str(eval_dir.resolve()),'--limit',str(a.semantic_limit)],cwd=ROOT,check=True)
+                semantic=json.loads((eval_dir/'metrics.json').read_text())
+                for encoder in ('tmr','omg'):
+                    value=semantic[f'{encoder}/multi_positive_top1']
+                    if value>semantic_best[encoder]:
+                        semantic_best[encoder]=value
+                        save(out/f'best_{encoder}.pt',payload)
+                save(out/'latest.pt',payload)
+                write_json(out/'semantic_latest.json',dict(epoch=epoch+1,step=step,metrics=semantic,best=semantic_best))
+                if run:run.log({f'semantic/{k}':v for k,v in semantic.items()},step=step)
             record=dict(epoch=epoch+1,step=step,train_loss=float(values[0]/values[1]),epoch_seconds=time.time()-epstart,validation=validation)
             with (out/'metrics.jsonl').open('a') as f:f.write(json.dumps(record)+'\n')
             write_json(out/'status.json',record);print(json.dumps(record),flush=True)

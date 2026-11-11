@@ -1025,6 +1025,9 @@ class DiffForcingWanModel(nn.Module):
         seq_len) is expanded to patch granularity; rope_ids' f_ids stays at
         frame level since rope_apply broadcasts across H/W internally.
         """
+        rollout_starts = x.get("rollout_starts")
+        rollout_history = x.get("rollout_history")
+        return_predictions = bool(x.get("return_predictions", False))
         history_probability = float(x.get("history_probability", 0.0))
         history_noise_std = float(x.get("history_noise_std", 0.0))
         if not 0 <= history_probability <= 1 or history_noise_std < 0:
@@ -1037,7 +1040,7 @@ class DiffForcingWanModel(nn.Module):
         batch_size = feature_original.shape[0]
         pad_seq_len = feature_original.shape[1]
         device = feature_original.device
-        n_windows = int(self.schedule_config.get("train_n_windows", 10))
+        n_windows = 1 if rollout_starts is not None else int(self.schedule_config.get("train_n_windows", 10))
 
         valid_len = []
         feature = []
@@ -1046,6 +1049,10 @@ class DiffForcingWanModel(nn.Module):
             valid_len.append(length)
             feature.append(feature_original[i, :length, ...])
         feature = self.preprocess(feature)  # list of (C, T_i, 1, 1)
+        history_features = None
+        if rollout_history is not None:
+            normalized_history = (rollout_history.detach() - self.mean) / self.std
+            history_features = self.preprocess([normalized_history[i, :n] for i,n in enumerate(valid_len)])
 
         # Text context + metadata. cross_attn_mask handles multi-segment Q->K
         # visibility; text_k_rope_ids / text_q_rope_ids carry per-segment rope
@@ -1086,6 +1093,9 @@ class DiffForcingWanModel(nn.Module):
                 )
                 for k in range(n_windows)
             ]
+            if rollout_starts is not None:
+                # Fractional phase keeps exactly c consecutive tokens (tail may shorten).
+                t_values = [torch.tensor((int(rollout_starts[i]) + self.time_scheduler.chunk_size - 1 + np.random.uniform(.001,.999)) / self.time_scheduler.chunk_size, device=device)]
             input_start_all, _, output_start, output_end = self.time_scheduler.get_windows(
                 [T_i] * n_windows, t_values, training=True,
             )
@@ -1131,7 +1141,8 @@ class DiffForcingWanModel(nn.Module):
             # Assemble packed sequence [clean | W_0 | ... | W_{N-1}].
             ca = clean_alphas[0][clean_frame_start:clean_frame_end]
             cb = clean_betas[0][clean_frame_start:clean_frame_end]
-            x0_c = x0_i[:, clean_frame_start:clean_frame_end, ...]
+            history_i = x0_i if history_features is None else history_features[i]
+            x0_c = history_i[:, clean_frame_start:clean_frame_end, ...]
             # Corrupt only shared historical inputs, never x0_i / future targets.
             selected = (clean_len > 0 and history_probability > 0
                         and torch.rand((), device=device).item() < history_probability)
@@ -1283,6 +1294,8 @@ class DiffForcingWanModel(nn.Module):
         # all W_k tokens and divide by the token count to get per-sample
         # MSE, then average across the batch.
         loss = 0.0
+        sample_losses = []
+        predictions = []
         for i in range(batch_size):
             pred_i = predicted_result[i]
             sample_se_sum = pred_i.new_zeros(())
@@ -1296,10 +1309,22 @@ class DiffForcingWanModel(nn.Module):
                         error, self.loss_matrix
                     )
                 sample_n += error.numel()
-            loss = loss + sample_se_sum / max(sample_n, 1)
+            sample_losses.append(sample_se_sum / max(sample_n, 1))
+            loss = loss + sample_losses[-1]
+            if return_predictions:
+                if self.prediction_type != 'vel' or self.time_scheduler.noise_type != 'linear':
+                    raise ValueError('Rollout reconstruction requires linear flow velocity')
+                _, ps, pe = all_targets[i][0]
+                tau = all_t[i][ps:pe] / self.time_embedding_scale
+                estimate = all_xt[i][:, ps:pe] + (1-tau)[None,:,None,None] * pred_i[:,ps:pe]
+                estimate = self.postprocess([estimate.detach()])[0] * self.std + self.mean
+                predictions.append(estimate)
         loss = loss / batch_size
-        return {"total": loss, "mse": loss,
-                "history_selected_fraction": loss.new_tensor(history_selected).mean()}
+        result = {"total": loss, "mse": loss,
+                  "history_selected_fraction": loss.new_tensor(history_selected).mean()}
+        if return_predictions:
+            result.update(predictions=predictions, sample_losses=torch.stack(sample_losses))
+        return result
 
     def generate(self, x):
         """

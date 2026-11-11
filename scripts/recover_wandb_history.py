@@ -55,9 +55,23 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--run-dir', type=Path, required=True)
     parser.add_argument('--training-pid', type=int, required=True)
+    parser.add_argument('--watch-native', action='store_true', help='Wait for a fatal native uploader error before taking over')
     args = parser.parse_args()
     lock = (args.run_dir / 'history_recovery.lock').open('w')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if args.watch_native:
+        debug = args.run_dir / 'wandb/latest-run/logs/debug-internal.log'
+        while Path(f'/proc/{args.training_pid}').exists():
+            if debug.exists():
+                with debug.open('rb') as stream:
+                    stream.seek(max(0, debug.stat().st_size - 131072))
+                    tail = stream.read().decode(errors='replace')
+                if 'filestream: fatal error' in tail:
+                    print('Native uploader failed; taking over persisted history',flush=True)
+                    break
+            time.sleep(30)
+        else:
+            return
     metadata = json.loads((args.run_dir / 'wandb_run.json').read_text())
     host = 'api.forge.coreweave.com'
     credentials = netrc.netrc().authenticators(host)

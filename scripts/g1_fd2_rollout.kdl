@@ -1,0 +1,10 @@
+layout {
+ pane name="FD2 self-rollout GPUs0-3 TMR+OMG" command="bash" {
+  args "/data/langlang/Project/FloodDiffusion2/scripts/run_g1_fd2_rollout_4gpu.sh"
+  close_on_exit false
+ }
+ pane name="W&B upload watchdog" command="bash" {
+  args "/data/langlang/Project/FloodDiffusion2/scripts/watch_g1_fd2_rollout_wandb.sh"
+  close_on_exit false
+ }
+}

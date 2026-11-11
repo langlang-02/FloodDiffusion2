@@ -76,3 +76,10 @@ class G1FD2(DiffForcingWanModel):
             text_module=ClipTextModule(clip_path, device),
         )
         self.model.gradient_checkpointing = activation_checkpointing
+
+    def forward(self, batch):
+        depth = int(batch.get('rollout_depth', 1))
+        if depth <= 1:
+            return super().forward(batch)
+        from .rollout import rollout_training
+        return rollout_training(self, batch, lambda data: super(G1FD2, self).forward(data))

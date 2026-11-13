@@ -94,6 +94,7 @@ def main():
     p.add_argument('--semantic-every',type=int,default=0)
     p.add_argument('--semantic-baseline')
     p.add_argument('--semantic-limit',type=int,default=0)
+    p.add_argument('--benchmark-report',help='Measured batch selection report, frozen with run identity')
     p.add_argument('--history-noise-std',type=float,default=0.)
     p.add_argument('--history-max-prob',type=float,default=.8)
     p.add_argument('--history-warmup-epochs',type=float,default=5.)
@@ -101,7 +102,6 @@ def main():
     a=p.parse_args()
     if not (0 <= a.history_max_prob <= 1) or a.history_noise_std < 0 or a.history_warmup_epochs < 0 or a.history_ramp_epochs <= 0:raise ValueError('Invalid history schedule')
     if a.rollout_depth < 1 or a.semantic_every < 0:raise ValueError('Invalid rollout/evaluation settings')
-    if a.rollout_depth > 1 and a.history_noise_std:raise ValueError('Use prediction feedback separately from Gaussian-history ablation')
     rank=int(os.environ['RANK']);local=int(os.environ['LOCAL_RANK']);world=int(os.environ['WORLD_SIZE'])
     torch.cuda.set_device(local);device=torch.device('cuda',local);dist.init_process_group('nccl',timeout=timedelta(minutes=60))
     torch.set_num_threads(2);torch.manual_seed(3407);np.random.seed(3407+rank);random.seed(3407+rank)
@@ -134,11 +134,15 @@ def main():
     identity['git_commit']=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
     identity['history_augmentation']=dict(kind='Gaussian latent history proxy, not model rollout',std=a.history_noise_std,max_probability=a.history_max_prob,warmup_epochs=a.history_warmup_epochs,ramp_epochs=a.history_ramp_epochs)
     if a.rollout_depth>1:identity['history_augmentation']['kind']='contiguous detached linear-flow x0 prediction feedback';identity['history_augmentation']['depth']=a.rollout_depth
+    if a.rollout_depth>1 and a.history_noise_std:
+        identity['history_augmentation']['kind']='contiguous detached x0 prediction feedback + Gaussian historical condition noise'
+        identity['history_augmentation']['noise_policy']='independent per-window selection; fresh noise on historical inputs only; targets and stored history unchanged'
     if a.semantic_every:
         identity['selection']='separate best TMR and OMG multi-positive top1; MPJPE auxiliary only'
         identity['evaluation_policy']=f'TMR and OMG every {a.semantic_every} new epochs and at completion; initial checkpoint baseline'
     identity['semantic_baseline_sha256']=sha256(Path(a.semantic_baseline)/'metrics.json') if a.semantic_baseline else None
     identity['init_checkpoint_sha256']=sha256(a.init_checkpoint) if a.init_checkpoint else None
+    if a.benchmark_report:identity['benchmark_report_sha256']=sha256(a.benchmark_report)
     if a.init_checkpoint:identity['initialization']=f'baseline {a.init_weights} weights; fresh optimizer and EMA; frozen VAE/CLIP'
     vae, parent_identity = load_vae(a.vae, device)
     if parent_identity['data_manifest_sha256'] != identity['data_sha256'] or parent_identity['rot_manifest_sha256'] != identity['rot_sha256']:
@@ -170,6 +174,13 @@ def main():
             run=wandb.init(project='flood-g1-fd2',entity='langlang-02-ustc',name=out.name,
                 id=old.get('id'),resume='must' if old else None,config=identity,dir=str(out),mode='online',allow_val_change=True)
             write_json(track,dict(id=run.id,url=run.url,entity=run.entity,project=run.project))
+            if a.benchmark_report:
+                benchmark=json.loads(Path(a.benchmark_report).read_text())
+                chosen=benchmark['selected'][str(a.rollout_depth)]
+                if chosen['batch_per_gpu']!=a.batch_per_gpu:raise ValueError('Batch differs from benchmark selection')
+                run.summary.update({'performance/selected_batch_per_gpu':a.batch_per_gpu,
+                    'performance/benchmark_samples_per_second':chosen['samples_per_second'],
+                    'performance/benchmark_peak_allocated_gib':chosen['peak_allocated_gib']})
             migration_path=out/'batch_size_migration.json'
             if a.resume and migration_path.exists():
                 migration=json.loads(migration_path.read_text())
@@ -214,9 +225,13 @@ def main():
                 counts=torch.tensor(list(model.text_module.last_condition_stats.values()),device=device,dtype=torch.float64);dist.all_reduce(counts)
                 peak=torch.tensor(torch.cuda.max_memory_allocated()/2**30,device=device);dist.all_reduce(peak,op=dist.ReduceOp.MAX)
                 selected=terms['history_selected_fraction'].detach().clone();dist.all_reduce(selected);selected/=world
+                noise_selected=terms.get('history_noise_selected_fraction',terms['history_selected_fraction'] if a.history_noise_std else selected.new_zeros(())).detach().clone()
+                dist.all_reduce(noise_selected);noise_selected/=world
                 if rank==0:
                     elapsed=time.time()-began;eta=elapsed/max(step-initial_step,1)*(total-step)
                     log={'history/rollout_depth':a.rollout_depth,'history/probability':probability,'history/selected_fraction':float(selected),'history/noise_std':a.history_noise_std,'history/epoch_progress':epoch+batch_index/len(loader),'train/loss':float(metric),'train/grad_norm':float(grad),'lr':lr,'epoch':epoch+1,'step':step,'eta_hours':eta/3600,'train/global_batch':int(counts[0]),'condition/cfg_dropout_fraction':float(counts[1]/counts[0]),'condition/gap_fraction':float(counts[2]/counts[3]),'condition/segments_per_sample':float(counts[4]/counts[0]),'memory/peak_allocated_gib':float(peak),'train/samples_per_second':(step-initial_step)*a.batch_per_gpu*world/elapsed}
+                    log['history/noise_selected_fraction']=float(noise_selected)
+                    log['history/prediction_selected_fraction']=float(selected) if a.rollout_depth>1 else 0.
                     write_json(out/'live_status.json',log)
                     print(json.dumps(log),flush=True)
                     if run:run.log(log,step=step)

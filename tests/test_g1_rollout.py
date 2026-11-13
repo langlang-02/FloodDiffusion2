@@ -6,12 +6,51 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 import torch
+import numpy as np
 from g1_fd2.rollout import rollout_training
 from models.diffusion_forcing_wan import DiffForcingWanModel
 from test_g1_fd2 import text_module
 
 
 class RolloutTests(unittest.TestCase):
+    def test_gaussian_corrupts_history_but_not_future_input_or_target(self):
+        model=DiffForcingWanModel(input_dim=4,hidden_dim=64,ffn_dim=128,freq_dim=16,num_heads=4,num_layers=2,
+            attn_type='partial',prediction_type='vel',text_module=text_module(),
+            schedule_config=dict(noise_type='linear',chunk_size=5,steps=10,random_epsilon=0.,sigma_type='zero',train_n_windows=8))
+        target=torch.randn(1,20,4);original=target.clone();inputs=[];losses=[]
+        def capture(xs,*args,**kwargs):
+            inputs.append(xs[0].detach().clone())
+            return [torch.zeros_like(xs[0],requires_grad=True)]
+        for std in [0.,.1]:
+            torch.manual_seed(91)
+            np.random.seed(91)
+            with patch.object(model.model,'forward',side_effect=capture):
+                result=model(dict(feature=target,feature_length=torch.tensor([20]),text=[['walk']],text_end=[[20]],
+                    rollout_starts=[4],rollout_history=torch.full_like(target,2.),history_probability=1.,history_noise_std=std))
+                losses.append(result['total'].detach())
+        self.assertFalse(torch.equal(inputs[0][:,:4],inputs[1][:,:4]))
+        torch.testing.assert_close(inputs[0][:,4:],inputs[1][:,4:])
+        torch.testing.assert_close(losses[0],losses[1])
+        torch.testing.assert_close(target,original)
+
+    def test_combined_noise_is_delegated_without_accumulating_in_prefix(self):
+        target=torch.zeros(1,15,4);calls=[]
+        marker=torch.tensor(2.,requires_grad=True)
+        def forward(data):
+            k=len(calls);calls.append(data)
+            self.assertEqual(data['history_probability'],1.)
+            self.assertEqual(data['history_noise_std'],.1)
+            torch.testing.assert_close(data['feature'],target)
+            self.assertFalse(data['rollout_history'].requires_grad)
+            return dict(sample_losses=marker[None]**2,predictions=[marker.expand(5,4)*(k+1)],history_selected_fraction=torch.tensor(1.))
+        result=rollout_training(SimpleNamespace(time_scheduler=SimpleNamespace(chunk_size=5)),
+            dict(feature=target,feature_length=torch.tensor([15]),rollout_depth=3,history_probability=1.,history_noise_std=.1),forward)
+        torch.testing.assert_close(calls[2]['rollout_history'][0,:5],torch.full((5,4),2.))
+        torch.testing.assert_close(calls[2]['rollout_history'][0,5:10],torch.full((5,4),4.))
+        self.assertEqual(float(result['history_noise_selected_fraction']),1.)
+        self.assertTrue((target==0).all())
+        result['total'].backward();self.assertAlmostEqual(float(marker.grad),4.)
+
     def test_contiguous_sticky_detached_feedback_and_unchanged_targets(self):
         target=torch.zeros(1,15,4)
         calls=[]
@@ -58,7 +97,8 @@ class RolloutTests(unittest.TestCase):
             return [velocity.requires_grad_()]
         with patch.object(model.model,'forward',side_effect=exact_velocity):
             terms=model(dict(feature=target,feature_length=torch.tensor([20]),text=[['walk']],text_end=[[20]],
-                rollout_starts=[4],rollout_history=torch.full_like(target,99),return_predictions=True))
+                rollout_starts=[4],rollout_history=torch.full_like(target,99),return_predictions=True,
+                history_probability=1.,history_noise_std=.1))
         torch.testing.assert_close(terms['predictions'][0],target[0,4:9],atol=1e-6,rtol=1e-6)
         self.assertFalse(terms['predictions'][0].requires_grad)
         self.assertLess(float(terms['total']),1e-10)

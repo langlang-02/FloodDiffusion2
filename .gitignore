@@ -50,3 +50,7 @@ tests/*
 !scripts/g1_fd2_segment.kdl
 !scripts/benchmark_g1_fd2_batch.py
 !scripts/migrate_g1_fd2_batch.py
+
+!scripts/prepare_g1_fd2_30fps.py
+!scripts/train_g1_fd2_30fps.py
+!scripts/evaluate_g1_fd2_30fps.py

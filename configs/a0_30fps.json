@@ -1,0 +1,38 @@
+{
+  "fps": 30,
+  "representation": "rot68_all",
+  "latent_dim": 32,
+  "vae_epoch": 700,
+  "vae_sha256": "f286242caa94c745ff0af0739890414d37a83f3960a8abcffe1eb93db6933b60",
+  "text": "UMT5-XXL",
+  "chunk_size": 8,
+  "steps": 32,
+  "active_chunks": 8,
+  "global_batch": 128,
+  "physical_gpus": [
+    4,
+    5,
+    6,
+    7
+  ],
+  "geometry_loss": false,
+  "learning_rate": 0.0002,
+  "eta_min": 1e-06,
+  "optimizer": "AdamW",
+  "betas": [
+    0.9,
+    0.99
+  ],
+  "weight_decay": 0.0,
+  "ema": 0.99,
+  "seed": 3407,
+  "max_updates": 300000,
+  "attn": "partial",
+  "random_epsilon": 0.05,
+  "cfg": [
+    2,
+    -1
+  ],
+  "source_split": "original take; mirrors grouped",
+  "epochs": null
+}

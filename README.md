@@ -199,3 +199,7 @@ SEED configurations, including MEI138-to-SOMA conversion and path conditioning.
 This project is licensed under the [MIT License](LICENSE).
 See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for third-party components.
 Third-party model weights and datasets retain their respective licenses.
+
+## G1 training
+
+See [A0 reproduction instructions](REPRODUCE_A0.md). Training data includes Motion Data by [Bones Studio](https://bones.studio/). Use of the underlying dataset is subject to the BONES Motion Capture Dataset License Agreement.

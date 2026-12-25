@@ -1033,6 +1033,8 @@ class DiffForcingWanModel(nn.Module):
         if not 0 <= history_probability <= 1 or history_noise_std < 0:
             raise ValueError("Invalid history corruption settings")
         history_selected = []
+        condition_training = bool(x.get("condition_training", True))
+        return_loss_bins = bool(x.get("return_loss_bins", False))
         x = self._extract_inputs(x)
         feature_original = x["feature"]
         feature_length = x["feature_length"]
@@ -1058,7 +1060,7 @@ class DiffForcingWanModel(nn.Module):
         # visibility; text_k_rope_ids / text_q_rope_ids carry per-segment rope
         # info when cross_rope=True (None otherwise).
         context, ctx_meta = self.text_module.get_context(
-            x, valid_len, device, self.param_dtype, training=True,
+            x, valid_len, device, self.param_dtype, training=condition_training,
         )
         cross_attn_mask_full = ctx_meta["cross_attn_mask"]
         text_k_rope_ids_full = ctx_meta.get("text_k_rope_ids")
@@ -1296,12 +1298,21 @@ class DiffForcingWanModel(nn.Module):
         loss = 0.0
         sample_losses = []
         predictions = []
+        bin_se = torch.zeros(3, device=device, dtype=torch.float64)
+        bin_count = torch.zeros_like(bin_se)
         for i in range(batch_size):
             pred_i = predicted_result[i]
             sample_se_sum = pred_i.new_zeros(())
             sample_n = 0
             for tgt, s, e in all_targets[i]:
                 error = pred_i[:, s:e, ...] - tgt
+                if return_loss_bins:
+                    tau = all_t[i][s:e] / self.time_embedding_scale
+                    bins = (tau * 3).long().clamp(0, 2)
+                    for b in range(3):
+                        selected_error = error[:, bins == b].detach().double()
+                        bin_se[b] += selected_error.square().sum()
+                        bin_count[b] += selected_error.numel()
                 if self.loss_matrix is None:
                     sample_se_sum = sample_se_sum + (error ** 2).sum()
                 else:
@@ -1317,11 +1328,13 @@ class DiffForcingWanModel(nn.Module):
                 _, ps, pe = all_targets[i][0]
                 tau = all_t[i][ps:pe] / self.time_embedding_scale
                 estimate = all_xt[i][:, ps:pe] + (1-tau)[None,:,None,None] * pred_i[:,ps:pe]
-                estimate = self.postprocess([estimate.detach()])[0] * self.std + self.mean
+                estimate = self.postprocess([estimate])[0] * self.std + self.mean
                 predictions.append(estimate)
         loss = loss / batch_size
         result = {"total": loss, "mse": loss,
                   "history_selected_fraction": loss.new_tensor(history_selected).mean()}
+        if return_loss_bins:
+            result.update(bin_se=bin_se, bin_count=bin_count)
         if return_predictions:
             result.update(predictions=predictions, sample_losses=torch.stack(sample_losses))
         return result
